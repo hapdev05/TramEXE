@@ -1,5 +1,7 @@
 # Trạm kiểm Claude (ClaudeStation.exe)
 
+**Tải về:** [release/ClaudeStation.exe](https://github.com/hapdev05/TramEXE/raw/main/release/ClaudeStation.exe) (~11 MB, Windows 10/11 64-bit, không cần cài Python). Lần đầu Windows có thể cảnh báo vì exe chưa ký số — bấm "More info → Run anyway".
+
 Một chương trình nhỏ chạy trên một máy Windows có **TaoThaoCloud**. Nó nối vào **Fleet**, nhận lệnh "kiểm usage
 Claude" từ thẻ **Tài khoản Claude** trên dashboard, mở hồ sơ trình duyệt tương ứng trong TaoThaoCloud, đọc
 % usage tuần / 5 giờ trên claude.ai rồi gửi kết quả về Fleet.
