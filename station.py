@@ -20,7 +20,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
-import getpass
 import importlib.util
 import json
 import logging
@@ -37,7 +36,7 @@ from types import ModuleType
 from typing import Any, TextIO
 from urllib.parse import urlsplit
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 APP_NAME = "ClaudeStation"
 ROLE = "claude_station"
 MIN_KEY_LEN = 32
@@ -136,9 +135,12 @@ def validate_fleet_url(url: Any) -> str:
 
 
 def validate_key(key: Any) -> str:
-    if not isinstance(key, str) or not key.strip():
+    if not isinstance(key, str):
         raise ConfigError("Thiếu key máy (tạo ở dashboard Fleet: trang Máy → Thêm máy)")
-    k = key.strip()
+    # 08/12: dán trong console Windows hay kéo theo ký tự điều khiển (^V) hoặc nháy bao quanh → bỏ đi trước khi kiểm
+    k = "".join(c for c in key if c.isprintable()).strip().strip("\"'").strip()
+    if not k:
+        raise ConfigError("Thiếu key máy (tạo ở dashboard Fleet: trang Máy → Thêm máy)")
     if any(c.isspace() for c in k):
         raise ConfigError("Key máy không được có khoảng trắng — dán lại đúng key dashboard hiện")
     if len(k) < MIN_KEY_LEN:
@@ -171,7 +173,7 @@ def save_config(path: Path, cfg: Config) -> None:
 
 
 def setup_interactive(path: Path, *, ask: Callable[[str], str] = input,
-                      ask_secret: Callable[[str], str] = getpass.getpass,
+                      ask_secret: Callable[[str], str] = input,
                       say: Callable[[str], None] = print) -> Config:
     """Hỏi URL Fleet + key máy trong console (hỏi lại tới khi hợp lệ), lưu vào `path`. Ctrl+Z/EOF → ConfigError."""
     say("── Cài đặt Trạm kiểm Claude ──")
@@ -185,7 +187,8 @@ def setup_interactive(path: Path, *, ask: Callable[[str], str] = input,
                 say(f"✗ {e.message}")
         while True:
             try:
-                key = validate_key(ask_secret("Key máy (không hiện khi gõ/dán): "))
+                # 08/12: ô ẩn (getpass) không nhận Ctrl+V trong console Windows → key "sai" dù dán đúng; hiện chữ
+                key = validate_key(ask_secret("Key máy (dán bằng chuột phải hoặc Ctrl+V, rồi Enter): "))
                 break
             except ConfigError as e:
                 say(f"✗ {e.message}")
