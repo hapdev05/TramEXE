@@ -42,6 +42,8 @@ API_TIMEOUT = httpx.Timeout(20.0, connect=5.0)
 LAUNCH_TIMEOUT = httpx.Timeout(90.0, connect=5.0)    # mở hồ sơ = tải + giải nén profile, có thể lâu
 CDP_HTTP_TIMEOUT = httpx.Timeout(15.0, connect=5.0)
 CDP_OPEN_TIMEOUT_S = 15.0
+CDP_CONNECT_TRIES = 5          # 08/12: nối tab hỏng (tab vừa bị thay khi khôi phục) → thử lại
+CDP_RETRY_WAIT_S = 1.5
 PAGE_READY_TIMEOUT_S = 60.0      # chờ tab claude.ai có chữ (tab vừa mở / vừa khôi phục: document.body còn null)
 PAGE_READY_POLL_S = 0.5
 FETCH_TIMEOUT_S = 60.0           # đoạn JS fetch account / organizations / usage
@@ -329,29 +331,41 @@ async def _wait_ready(cdp: _Cdp) -> None:
 
 async def read_claude_page(debug_url: str, *, transport: httpx.AsyncBaseTransport | None = None) -> dict[str, Any]:
     """Nối CDP vào trình duyệt của hồ sơ, đọc account / organizations / usage bằng fetch cùng origin claude.ai."""
+    # 08/12 (trạm thật: "server rejected WebSocket connection: HTTP 500"): ngay sau khi mở hồ sơ, TaoThaoCloud khôi
+    # phục tab cũ nên mã tab vừa lấy từ /json/list có thể đã bị thay → nối hỏng. Thử lại với danh sách tab MỚI; từ
+    # lần thứ 3 tự mở tab claude.ai mới. Chỉ lỗi NỐI tab mới thử lại — lỗi sau khi đã nối (trang, fetch) báo ngay.
     async with httpx.AsyncClient(base_url=debug_url.rstrip("/"), transport=transport) as client:
-        targets = await _cdp_json(client, "GET", "/json/list")
-        if not isinstance(targets, list):
-            raise ClaudeUsageError("Cổng debug trình duyệt trả danh sách tab lạ (/json/list)")
-        tab = next((t for t in targets if isinstance(t, dict) and t.get("type") == "page"
-                    and _on_claude(t.get("url"))), None)
-        created = tab is None
-        if tab is None:
-            tab = await _cdp_json(client, "PUT", f"/json/new?{USAGE_URL}")   # Chrome mới đòi PUT
-            if not isinstance(tab, dict):
-                raise ClaudeUsageError("Mở tab claude.ai mới qua CDP trả dữ liệu lạ (/json/new)")
-        ws_url = tab.get("webSocketDebuggerUrl")
-        try:
-            if not isinstance(ws_url, str) or not ws_url:
-                raise ClaudeUsageError("Tab claude.ai không có webSocketDebuggerUrl (đang có công cụ khác gắn vào tab?)")
-            ws_url = ws_url.replace("://localhost", "://127.0.0.1")
-            raw = await _read_tab(ws_url)
-        finally:
-            if created and tab.get("id"):
-                try:
-                    await _cdp_json(client, "GET", f"/json/close/{tab['id']}")
-                except ClaudeUsageError as e:   # đã có kết quả / lỗi chính; tab thừa không hại — chỉ log
-                    log.warning("[claude_usage] không đóng được tab đã mở: %s", e)
+        fails: list[str] = []
+        for attempt in range(CDP_CONNECT_TRIES):
+            targets = await _cdp_json(client, "GET", "/json/list")
+            if not isinstance(targets, list):
+                raise ClaudeUsageError("Cổng debug trình duyệt trả danh sách tab lạ (/json/list)")
+            tab = None if attempt >= 2 else next((t for t in targets if isinstance(t, dict) and t.get("type") == "page"
+                                                  and _on_claude(t.get("url"))), None)
+            created = tab is None
+            if tab is None:
+                tab = await _cdp_json(client, "PUT", f"/json/new?{USAGE_URL}")   # Chrome mới đòi PUT
+                if not isinstance(tab, dict):
+                    raise ClaudeUsageError("Mở tab claude.ai mới qua CDP trả dữ liệu lạ (/json/new)")
+            ws_url = tab.get("webSocketDebuggerUrl")
+            try:
+                if not isinstance(ws_url, str) or not ws_url:
+                    raise ClaudeUsageError("Tab claude.ai không có webSocketDebuggerUrl (đang có công cụ khác gắn vào tab?)")
+                ws_url = ws_url.replace("://localhost", "://127.0.0.1")
+                raw = await _read_tab(ws_url)
+                break
+            except _TabConnectError as e:
+                fails.append(e.message)
+                log.warning("[claude_usage] lần %d/%d: %s", attempt + 1, CDP_CONNECT_TRIES, e.message)
+            finally:
+                if created and tab.get("id"):
+                    try:
+                        await _cdp_json(client, "GET", f"/json/close/{tab['id']}")
+                    except ClaudeUsageError as e:   # đã có kết quả / lỗi chính; tab thừa không hại — chỉ log
+                        log.warning("[claude_usage] không đóng được tab đã mở: %s", e)
+            await asyncio.sleep(CDP_RETRY_WAIT_S * (attempt + 1))
+        else:
+            raise ClaudeUsageError(f"Không nối được tab claude.ai qua CDP sau {CDP_CONNECT_TRIES} lần — lần cuối: {fails[-1]}")
     if not isinstance(raw, dict):
         raise ClaudeUsageError("Đọc trang claude.ai trả dữ liệu lạ")
     if raw.get("error"):
@@ -365,12 +379,16 @@ async def read_claude_page(debug_url: str, *, transport: httpx.AsyncBaseTranspor
     return {"account": raw.get("account"), "orgs": raw.get("orgs") or [], "usage": usage}
 
 
+class _TabConnectError(ClaudeUsageError):
+    """Không mở được WebSocket tới tab (mã tab cũ / trình duyệt chưa sẵn) — read_claude_page thử lại."""
+
+
 async def _read_tab(ws_url: str) -> Any:
     async with contextlib.AsyncExitStack() as stack:
         try:
             ws = await stack.enter_async_context(_ws_connect(ws_url))
-        except Exception as e:  # OSError / TimeoutError / InvalidStatus… — gói lại kèm lý do
-            raise ClaudeUsageError(f"Không nối được tab claude.ai qua CDP ({ws_url}): {type(e).__name__}: {e}") from e
+        except Exception as e:  # OSError / TimeoutError / InvalidStatus… — gói lại kèm lý do (read_claude_page thử lại)
+            raise _TabConnectError(f"Không nối được tab claude.ai qua CDP ({ws_url}): {type(e).__name__}: {e}") from e
         cdp = _Cdp(ws)
         await _wait_ready(cdp)
         href = await cdp.evaluate("location.href", timeout=15.0)
