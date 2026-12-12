@@ -271,12 +271,13 @@ class _Cdp:
                         break
         except TimeoutError as e:
             raise ClaudeUsageError(f"Trình duyệt không trả lời lệnh CDP {method} trong {timeout:g} s") from e
-        except (ValueError, OSError) as e:
+        except ValueError as e:
             raise ClaudeUsageError(f"CDP {method} hỏng: {type(e).__name__}: {e}") from e
-        except Exception as e:  # websockets.exceptions.ConnectionClosed… — gói lại kèm lý do, không nuốt
+        except Exception as e:  # OSError / websockets ConnectionClosed… — socket tab chết: gói lại kèm lý do, không nuốt
             if isinstance(e, ClaudeUsageError):
                 raise
-            raise ClaudeUsageError(f"Mất kết nối CDP tới tab claude.ai ({method}): {type(e).__name__}: {e}") from e
+            # 11/12: socket tab rớt giữa chừng (TaoThaoCloud khôi phục/thay tab) → read_claude_page mở tab MỚI thử lại
+            raise _TabConnectError(f"Mất kết nối CDP tới tab claude.ai ({method}): {type(e).__name__}: {e}") from e
         if msg.get("error"):
             err = msg["error"]
             raise ClaudeUsageError(f"CDP {method} báo lỗi: "
@@ -323,6 +324,8 @@ async def _wait_ready(cdp: _Cdp) -> None:
             if await cdp.evaluate(_READY_JS, timeout=min(left, 15.0)) is True:
                 return
             last_err = None
+        except _TabConnectError:
+            raise   # socket chết thì chờ tiếp trên nó vô ích (đã phí 60 s) — để vòng ngoài thử tab mới
         except ClaudeUsageError as e:
             # trang đang chuyển hướng / ngữ cảnh JS bị huỷ giữa chừng → thử lại tới hết giờ; lý do giữ lại cho lỗi
             last_err = e.message

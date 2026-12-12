@@ -36,7 +36,7 @@ from types import ModuleType
 from typing import Any, TextIO
 from urllib.parse import urlsplit
 
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 APP_NAME = "ClaudeStation"
 ROLE = "claude_station"
 MIN_KEY_LEN = 32
